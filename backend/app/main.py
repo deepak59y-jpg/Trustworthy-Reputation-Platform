@@ -1,17 +1,36 @@
 import os
+import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
-from typing import Dict, Any
+from typing import Dict, Any, List, Optional
 
-from fastapi import FastAPI, HTTPException, status
+import bcrypt
+from fastapi import FastAPI, HTTPException, status, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from neo4j import AsyncGraphDatabase
 import numpy as np
 
-from app.schemas import EndorsementCreatePayload, MilestoneCreatePayload
-from app.math_engine import compute_eigen_trust, calculate_delivery_velocity
+from app.schemas import (
+    EndorsementCreatePayload,
+    MilestoneCreatePayload,
+    MilestoneUpdateStatusPayload,
+    MilestoneResponse,
+    MilestoneStatus,
+    MILESTONE_TRANSITIONS,
+    UserRegisterPayload,
+    UserLoginPayload,
+    AuthUserResponse,
+)
+from app.math_engine import (
+    compute_eigen_trust,
+    calculate_delivery_velocity,
+    calculate_ghosting_penalty,
+    normalize_trust_score,
+    calculate_composite_score,
+)
 
-app = FastAPI(title="TrustGraph API Service Engine", version="1.0")
+app = FastAPI(title="TrustGraph API Service Engine", version="2.0")
 
 # CORS setup
 app.add_middleware(
@@ -27,12 +46,76 @@ NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
 NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password123")
 
+# Shared secret trusted only by the Next.js server (never shipped to the browser).
+# It authenticates that a milestone-write request is coming from our own frontend
+# server, which has already validated the caller's NextAuth session and attaches
+# the real session user id via X-User-Id.
+INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "local-dev-internal-key")
+
+# Two demo accounts pre-seeded so `docker-compose up` gives a working two-user demo
+# out of the box (see README / task brief for credentials).
+DEMO_USERS = [
+    {"id": "31bfa98e-473d-4952-b138-164789b7aa12", "username": "user1", "password": "password123"},
+    {"id": "76da89fe-832d-4112-a894-27489bb289cf", "username": "user2", "password": "password123"},
+]
+
 # Local in-memory DB for fallback/testing
 mock_db = {
-    "users": {},         # user_id: {created_at, username}
+    "users": {},         # user_id: {created_at, username, password_hash}
     "endorsements": [],  # list of dicts: {source_id, target_id, stake_weight, created_at, edge_id}
-    "milestones": []     # list of dicts: {client_id, provider_id, title, deadline, status, delivered_at}
+    "milestones": []     # list of dicts: {id, client_id, provider_id, title, deadline, status, submitted_at, on_time}
 }
+
+# In-memory sliding-window rate limiter for endorsement creation. Single-process
+# only (resets on restart, not shared across replicas) - sufficient to slow down
+# a naive coordinated fake-endorsement ring in this local demo; a production
+# deployment would move this to a shared store (e.g. Redis).
+_endorsement_request_log: Dict[str, list] = defaultdict(list)
+ENDORSEMENT_RATE_LIMIT_MAX = 5
+ENDORSEMENT_RATE_LIMIT_WINDOW_SECONDS = 60.0
+
+
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    try:
+        return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+    except ValueError:
+        return False
+
+
+def check_endorsement_rate_limit(source_user_id: str) -> None:
+    now = time.monotonic()
+    window_start = now - ENDORSEMENT_RATE_LIMIT_WINDOW_SECONDS
+    timestamps = _endorsement_request_log[source_user_id]
+    while timestamps and timestamps[0] < window_start:
+        timestamps.pop(0)
+    if len(timestamps) >= ENDORSEMENT_RATE_LIMIT_MAX:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Endorsement rate limit exceeded. Please slow down."
+        )
+    timestamps.append(now)
+
+
+async def verify_internal_actor(
+    x_internal_key: str = Header(..., alias="X-Internal-Key"),
+    x_user_id: str = Header(..., alias="X-User-Id"),
+) -> UUID:
+    """
+    Trusts the caller's asserted user id only if it was forwarded by our own
+    frontend server (proven via the shared X-Internal-Key). The browser never
+    sees this key, so it cannot spoof another user's id directly against the API.
+    """
+    if x_internal_key != INTERNAL_API_KEY:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Invalid internal service credentials.")
+    try:
+        return UUID(x_user_id)
+    except ValueError:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Invalid X-User-Id header.")
+
 
 async def get_neo4j_driver():
     try:
@@ -43,28 +126,175 @@ async def get_neo4j_driver():
     except Exception:
         return None
 
+
 @app.on_event("startup")
 async def startup_event():
-    # Pre-populate mock database with some default users for testing
-    user1_id = "31bfa98e-473d-4952-b138-164789b7aa12"
-    user2_id = "76da89fe-832d-4112-a894-27489bb289cf"
-    mock_db["users"][UUID(user1_id)] = {
-        "username": "user1",
-        "created_at": datetime.now(timezone.utc).isoformat()
+    now_utc = datetime.now(timezone.utc).isoformat()
+
+    # Pre-populate mock database with default users for testing/fallback
+    for demo_user in DEMO_USERS:
+        mock_db["users"][UUID(demo_user["id"])] = {
+            "username": demo_user["username"],
+            "created_at": now_utc,
+            "password_hash": hash_password(demo_user["password"]),
+        }
+
+    # Best-effort: mirror init.cypher's schema constraints and seed the same demo
+    # users into Neo4j so the graph store and the in-memory fallback agree.
+    driver = await get_neo4j_driver()
+    if driver:
+        try:
+            async with driver.session() as session:
+                await session.run(
+                    "CREATE CONSTRAINT unique_user_id IF NOT EXISTS FOR (u:User) REQUIRE u.id IS UNIQUE"
+                )
+                await session.run(
+                    "CREATE CONSTRAINT unique_milestone_id IF NOT EXISTS FOR (m:Milestone) REQUIRE m.id IS UNIQUE"
+                )
+                for demo_user in DEMO_USERS:
+                    await session.run(
+                        """
+                        MERGE (u:User {id: $id})
+                        ON CREATE SET u.username = $username, u.created_at = $created_at, u.password_hash = $password_hash
+                        """,
+                        {
+                            "id": demo_user["id"],
+                            "username": demo_user["username"],
+                            "created_at": now_utc,
+                            "password_hash": mock_db["users"][UUID(demo_user["id"])]["password_hash"],
+                        }
+                    )
+        except Exception:
+            pass
+        finally:
+            await driver.close()
+
+
+@app.post("/api/v1/auth/register", response_model=AuthUserResponse, status_code=status.HTTP_201_CREATED)
+async def register_user(payload: UserRegisterPayload):
+    existing_id: Optional[str] = None
+
+    driver = await get_neo4j_driver()
+    if driver:
+        try:
+            async with driver.session() as session:
+                res = await session.run(
+                    "MATCH (u:User {username: $username}) RETURN u.id as id", {"username": payload.username}
+                )
+                record = await res.single()
+                if record:
+                    existing_id = record["id"]
+        except Exception:
+            pass
+        finally:
+            await driver.close()
+
+    if not existing_id:
+        for uid, u in mock_db["users"].items():
+            if u["username"] == payload.username:
+                existing_id = str(uid)
+                break
+
+    if existing_id:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail="Username already taken.")
+
+    user_id = str(uuid4())
+    now_utc = datetime.now(timezone.utc).isoformat()
+    password_hash = hash_password(payload.password)
+
+    driver = await get_neo4j_driver()
+    if driver:
+        try:
+            async with driver.session() as session:
+                await session.run(
+                    """
+                    MERGE (u:User {id: $id})
+                    ON CREATE SET u.username = $username, u.created_at = $created_at, u.password_hash = $password_hash
+                    """,
+                    {"id": user_id, "username": payload.username, "created_at": now_utc, "password_hash": password_hash}
+                )
+        except Exception:
+            pass
+        finally:
+            await driver.close()
+
+    mock_db["users"][UUID(user_id)] = {
+        "username": payload.username,
+        "created_at": now_utc,
+        "password_hash": password_hash,
     }
-    mock_db["users"][UUID(user2_id)] = {
-        "username": "user2",
-        "created_at": datetime.now(timezone.utc).isoformat()
-    }
+
+    return AuthUserResponse(id=user_id, username=payload.username)
+
+
+@app.post("/api/v1/auth/login", response_model=AuthUserResponse)
+async def login_user(payload: UserLoginPayload):
+    record_data: Optional[Dict[str, str]] = None
+
+    driver = await get_neo4j_driver()
+    if driver:
+        try:
+            async with driver.session() as session:
+                res = await session.run(
+                    "MATCH (u:User {username: $username}) RETURN u.id as id, u.password_hash as password_hash",
+                    {"username": payload.username}
+                )
+                record = await res.single()
+                if record and record["password_hash"]:
+                    record_data = {"id": record["id"], "password_hash": record["password_hash"]}
+        except Exception:
+            pass
+        finally:
+            await driver.close()
+
+    if not record_data:
+        for uid, u in mock_db["users"].items():
+            if u["username"] == payload.username and u.get("password_hash"):
+                record_data = {"id": str(uid), "password_hash": u["password_hash"]}
+                break
+
+    if not record_data or not verify_password(payload.password, record_data["password_hash"]):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password.")
+
+    return AuthUserResponse(id=record_data["id"], username=payload.username)
+
+
+@app.get("/api/v1/users")
+async def list_users():
+    driver = await get_neo4j_driver()
+    if driver:
+        try:
+            async with driver.session() as session:
+                res = await session.run(
+                    "MATCH (u:User) RETURN u.id as id, u.username as username ORDER BY u.username"
+                )
+                users = [{"id": record["id"], "username": record["username"]} async for record in res]
+                if users:
+                    return users
+        except Exception:
+            pass
+        finally:
+            await driver.close()
+
+    return [
+        {"id": str(uid), "username": u["username"]}
+        for uid, u in mock_db["users"].items()
+    ]
+
 
 @app.post("/api/v1/endorsements", status_code=status.HTTP_201_CREATED)
 async def create_endorsement(payload: EndorsementCreatePayload):
-    # Rule 5.1: Cyclical Edge Validation (Self-Endorsement Ban)
+    # Rule 5.1: Cyclical Edge Validation (Self-Endorsement Ban), enforced at the API
+    # layer (not just the Neo4j uniqueness constraint) so the check runs before any
+    # graph write is attempted.
     if payload.source_user_id == payload.target_user_id:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Self-endorsement is strictly prohibited."
         )
+
+    # Rule 5.2: Basic rate limiting to slow down coordinated fake-endorsement rings.
+    check_endorsement_rate_limit(str(payload.source_user_id))
 
     now_utc = datetime.now(timezone.utc).isoformat()
     edge_id = str(uuid4())[:8]
@@ -114,6 +344,269 @@ async def create_endorsement(payload: EndorsementCreatePayload):
         "applied_at": now_utc
     }
 
+
+async def fetch_milestone(milestone_id: str) -> Optional[Dict[str, Any]]:
+    driver = await get_neo4j_driver()
+    if driver:
+        try:
+            async with driver.session() as session:
+                res = await session.run(
+                    """
+                    MATCH (c:User)-[:COMMITTED_TO {role: "Client"}]->(m:Milestone {id: $id})
+                    MATCH (p:User)-[:COMMITTED_TO {role: "Provider"}]->(m)
+                    OPTIONAL MATCH (p)-[d:DELIVERED]->(m)
+                    RETURN m.id as id, m.title as title, m.deadline as deadline, m.status as status,
+                           c.id as client_id, p.id as provider_id,
+                           d.submitted_at as submitted_at, d.on_time as on_time
+                    """,
+                    {"id": milestone_id}
+                )
+                record = await res.single()
+                if record:
+                    return {
+                        "id": record["id"],
+                        "title": record["title"],
+                        "deadline": datetime.fromisoformat(record["deadline"]),
+                        "status": MilestoneStatus(record["status"]),
+                        "client_id": UUID(record["client_id"]),
+                        "provider_id": UUID(record["provider_id"]),
+                        "submitted_at": datetime.fromisoformat(record["submitted_at"]) if record["submitted_at"] else None,
+                        "on_time": record["on_time"],
+                    }
+                return None
+        except Exception:
+            pass
+        finally:
+            await driver.close()
+
+    for m in mock_db["milestones"]:
+        if m["id"] == milestone_id:
+            return m
+    return None
+
+
+@app.post("/api/v1/milestones", response_model=MilestoneResponse, status_code=status.HTTP_201_CREATED)
+async def create_milestone(
+    payload: MilestoneCreatePayload,
+    actor_id: UUID = Depends(verify_internal_actor),
+):
+    if payload.client_id == payload.provider_id:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Client and provider must be different users.")
+    if actor_id not in (payload.client_id, payload.provider_id):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Only a party to the milestone may create it.")
+
+    milestone_id = str(uuid4())
+    now_utc_iso = datetime.now(timezone.utc).isoformat()
+    deadline_utc = payload.deadline.astimezone(timezone.utc)
+
+    driver = await get_neo4j_driver()
+    if driver:
+        try:
+            async with driver.session() as session:
+                await session.run(
+                    """
+                    MERGE (c:User {id: $client_id})
+                    ON CREATE SET c.username = $client_username, c.created_at = $created_at
+                    MERGE (p:User {id: $provider_id})
+                    ON CREATE SET p.username = $provider_username, p.created_at = $created_at
+                    MERGE (m:Milestone {id: $milestone_id})
+                    SET m.title = $title, m.deadline = $deadline, m.status = $status, m.created_at = $created_at
+                    MERGE (c)-[rc:COMMITTED_TO]->(m)
+                    SET rc.role = "Client"
+                    MERGE (p)-[rp:COMMITTED_TO]->(m)
+                    SET rp.role = "Provider"
+                    """,
+                    {
+                        "client_id": str(payload.client_id),
+                        "client_username": f"user_{str(payload.client_id)[:6]}",
+                        "provider_id": str(payload.provider_id),
+                        "provider_username": f"user_{str(payload.provider_id)[:6]}",
+                        "milestone_id": milestone_id,
+                        "title": payload.title,
+                        "deadline": deadline_utc.isoformat(),
+                        "status": MilestoneStatus.PROPOSED.value,
+                        "created_at": now_utc_iso,
+                    }
+                )
+        except Exception:
+            pass
+        finally:
+            await driver.close()
+
+    mock_db["milestones"].append({
+        "id": milestone_id,
+        "client_id": payload.client_id,
+        "provider_id": payload.provider_id,
+        "title": payload.title,
+        "deadline": deadline_utc,
+        "status": MilestoneStatus.PROPOSED,
+        "submitted_at": None,
+        "on_time": None,
+    })
+
+    return MilestoneResponse(
+        id=milestone_id,
+        title=payload.title,
+        deadline=deadline_utc,
+        status=MilestoneStatus.PROPOSED,
+        client_id=payload.client_id,
+        provider_id=payload.provider_id,
+        role="Client" if actor_id == payload.client_id else "Provider",
+    )
+
+
+@app.patch("/api/v1/milestones/{milestone_id}/status", response_model=MilestoneResponse)
+async def update_milestone_status(
+    milestone_id: str,
+    payload: MilestoneUpdateStatusPayload,
+    actor_id: UUID = Depends(verify_internal_actor),
+):
+    milestone = await fetch_milestone(milestone_id)
+    if not milestone:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Milestone not found.")
+
+    if actor_id not in (milestone["client_id"], milestone["provider_id"]):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Only a party to this milestone may update it.")
+
+    current_status: MilestoneStatus = milestone["status"]
+    new_status = payload.new_status
+
+    if new_status not in MILESTONE_TRANSITIONS.get(current_status, set()):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail=f"Cannot transition milestone from {current_status.value} to {new_status.value}."
+        )
+
+    now = datetime.now(timezone.utc)
+    deadline = milestone["deadline"]
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+
+    submitted_at: Optional[datetime] = milestone.get("submitted_at")
+    on_time: Optional[bool] = milestone.get("on_time")
+
+    if new_status == MilestoneStatus.ACTIVE:
+        if actor_id != milestone["provider_id"]:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Only the provider may accept a proposed milestone.")
+    elif new_status == MilestoneStatus.DELIVERED:
+        if actor_id != milestone["provider_id"]:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Only the provider may submit a deliverable.")
+        submitted_at = now
+        on_time = now <= deadline
+    elif new_status == MilestoneStatus.MISSED:
+        if now <= deadline:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Milestone deadline has not yet passed.")
+    elif new_status == MilestoneStatus.DISPUTED:
+        if actor_id != milestone["client_id"]:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Only the client may raise a dispute.")
+
+    driver = await get_neo4j_driver()
+    if driver:
+        try:
+            async with driver.session() as session:
+                await session.run(
+                    "MATCH (m:Milestone {id: $id}) SET m.status = $status",
+                    {"id": milestone_id, "status": new_status.value}
+                )
+                if new_status == MilestoneStatus.DELIVERED:
+                    await session.run(
+                        """
+                        MATCH (p:User {id: $provider_id}), (m:Milestone {id: $id})
+                        MERGE (p)-[d:DELIVERED]->(m)
+                        SET d.submitted_at = $submitted_at, d.on_time = $on_time
+                        """,
+                        {
+                            "provider_id": str(milestone["provider_id"]),
+                            "id": milestone_id,
+                            "submitted_at": submitted_at.isoformat(),
+                            "on_time": on_time,
+                        }
+                    )
+        except Exception:
+            pass
+        finally:
+            await driver.close()
+
+    for m in mock_db["milestones"]:
+        if m["id"] == milestone_id:
+            m["status"] = new_status
+            m["submitted_at"] = submitted_at
+            m["on_time"] = on_time
+            break
+
+    return MilestoneResponse(
+        id=milestone_id,
+        title=milestone["title"],
+        deadline=deadline,
+        status=new_status,
+        client_id=milestone["client_id"],
+        provider_id=milestone["provider_id"],
+        role="Client" if actor_id == milestone["client_id"] else "Provider",
+        submitted_at=submitted_at,
+        on_time=on_time,
+    )
+
+
+@app.get("/api/v1/users/{user_id}/milestones", response_model=List[MilestoneResponse])
+async def get_user_milestones(user_id: UUID):
+    results: List[MilestoneResponse] = []
+    used_neo4j = False
+
+    driver = await get_neo4j_driver()
+    if driver:
+        try:
+            async with driver.session() as session:
+                res = await session.run(
+                    """
+                    MATCH (u:User {id: $user_id})-[r:COMMITTED_TO]->(m:Milestone)
+                    MATCH (c:User)-[:COMMITTED_TO {role: "Client"}]->(m)
+                    MATCH (p:User)-[:COMMITTED_TO {role: "Provider"}]->(m)
+                    OPTIONAL MATCH (p)-[d:DELIVERED]->(m)
+                    RETURN m.id as id, m.title as title, m.deadline as deadline, m.status as status,
+                           c.id as client_id, p.id as provider_id, r.role as role,
+                           d.submitted_at as submitted_at, d.on_time as on_time
+                    ORDER BY m.deadline DESC
+                    """,
+                    {"user_id": str(user_id)}
+                )
+                async for record in res:
+                    results.append(MilestoneResponse(
+                        id=record["id"],
+                        title=record["title"],
+                        deadline=datetime.fromisoformat(record["deadline"]),
+                        status=MilestoneStatus(record["status"]),
+                        client_id=UUID(record["client_id"]),
+                        provider_id=UUID(record["provider_id"]),
+                        role=record["role"],
+                        submitted_at=datetime.fromisoformat(record["submitted_at"]) if record["submitted_at"] else None,
+                        on_time=record["on_time"],
+                    ))
+                used_neo4j = True
+        except Exception:
+            used_neo4j = False
+        finally:
+            await driver.close()
+
+    if not used_neo4j:
+        results = []
+        for m in mock_db["milestones"]:
+            if m["client_id"] == user_id or m["provider_id"] == user_id:
+                results.append(MilestoneResponse(
+                    id=m["id"],
+                    title=m["title"],
+                    deadline=m["deadline"],
+                    status=m["status"],
+                    client_id=m["client_id"],
+                    provider_id=m["provider_id"],
+                    role="Client" if m["client_id"] == user_id else "Provider",
+                    submitted_at=m.get("submitted_at"),
+                    on_time=m.get("on_time"),
+                ))
+        results.sort(key=lambda r: r.deadline, reverse=True)
+
+    return results
+
+
 @app.get("/api/v1/reputation/{user_id}")
 async def get_reputation(user_id: UUID):
     # Fetch all data to compute EigenTrust
@@ -142,18 +635,21 @@ async def get_reputation(user_id: UUID):
                     async for record in endorsement_res
                 ]
 
-                # Get milestones for requested user
+                # Get milestones where the requested user is the Provider (the party
+                # whose behavior - on-time delivery vs. ghosting - drives V_u and the
+                # ghosting penalty).
                 milestone_res = await session.run(
                     """
-                    MATCH (u:User {id: $user_id})-[r:COMMITTED_TO]->(m:Milestone)
+                    MATCH (u:User {id: $user_id})-[r:COMMITTED_TO {role: "Provider"}]->(m:Milestone)
                     OPTIONAL MATCH (u)-[d:DELIVERED]->(m)
-                    RETURN m.id as id, m.status as status, d.on_time as on_time
+                    RETURN m.status as status, m.deadline as deadline, d.on_time as on_time
                     """,
                     {"user_id": str(user_id)}
                 )
                 milestones_list = [
                     {
                         "status": record["status"],
+                        "deadline": record["deadline"],
                         "on_time": record["on_time"] if record["on_time"] is not None else False
                     }
                     async for record in milestone_res
@@ -171,7 +667,12 @@ async def get_reputation(user_id: UUID):
             users_list.append(user_id)
         endorsements_list = mock_db["endorsements"]
         milestones_list = [
-            m for m in mock_db["milestones"]
+            {
+                "status": m["status"].value if hasattr(m["status"], "value") else m["status"],
+                "deadline": m["deadline"],
+                "on_time": m.get("on_time") if m.get("on_time") is not None else False,
+            }
+            for m in mock_db["milestones"]
             if m["provider_id"] == user_id
         ]
 
@@ -214,6 +715,12 @@ async def get_reputation(user_id: UUID):
     disputed = 0
     total = len(milestones_list)
 
+    # Ghosting: elapsed time past deadline on any milestone still Active (i.e. the
+    # provider has neither delivered nor been marked Missed/Disputed). We take the
+    # worst (longest) silence across concurrent milestones as t_silent.
+    now_dt = datetime.now(timezone.utc)
+    silent_seconds = 0.0
+
     for m in milestones_list:
         status_val = m.get("status")
         if status_val in ["Delivered", "Disputed"]:
@@ -222,17 +729,33 @@ async def get_reputation(user_id: UUID):
                 on_time += 1
         if status_val == "Disputed":
             disputed += 1
+        if status_val == "Active":
+            deadline = m.get("deadline")
+            if deadline:
+                if isinstance(deadline, str):
+                    deadline = datetime.fromisoformat(deadline)
+                if deadline.tzinfo is None:
+                    deadline = deadline.replace(tzinfo=timezone.utc)
+                elapsed = (now_dt - deadline).total_seconds()
+                if elapsed > silent_seconds:
+                    silent_seconds = elapsed
 
     delivery_velocity = calculate_delivery_velocity(completed, on_time)
     dispute_rate = disputed / total if total > 0 else 0.0
+    ghosting_penalty = calculate_ghosting_penalty(silent_seconds)
 
     # Rule 4.1: Cold-start check
-    # Under cold-start conditions (total milestones == 0), the account must inherit a default base score
-    # derived exclusively from the uniform anchor distribution vector p (1/n) without skewing.
+    # Under cold-start conditions (total milestones == 0), the account must inherit a
+    # default base score derived exclusively from the uniform anchor distribution
+    # vector p (1/n) without skewing.
     if total == 0:
         user_score = float(pre_trust_p[target_idx, 0])
         delivery_velocity = 0.0
         dispute_rate = 0.0
+        ghosting_penalty = 0.0
+
+    trust_component = normalize_trust_score(user_score, n)
+    composite_score = calculate_composite_score(trust_component, delivery_velocity, ghosting_penalty)
 
     return {
         "user_id": str(user_id),
@@ -240,7 +763,9 @@ async def get_reputation(user_id: UUID):
             "global_reputation_score": round(user_score, 5),
             "network_percentile": round(percentile, 1),
             "delivery_velocity": round(delivery_velocity, 3),
-            "dispute_rate": round(dispute_rate, 3)
+            "dispute_rate": round(dispute_rate, 3),
+            "composite_score": round(composite_score, 5),
+            "ghosting_penalty": round(ghosting_penalty, 5),
         },
         "last_updated": datetime.now(timezone.utc).isoformat()
     }

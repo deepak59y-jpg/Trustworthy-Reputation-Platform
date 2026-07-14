@@ -1,4 +1,21 @@
+import math
+
 import numpy as np
+
+# Ghosting penalty decay constants.
+# Exponential (not linear) decay: harm from unresponsiveness accrues quickly once a
+# provider goes silent past a deadline, then saturates at GHOSTING_PENALTY_CAP rather
+# than growing unbounded - a single very-overdue milestone shouldn't be able to drive
+# the composite score to an arbitrarily large negative number. A linear ramp would
+# either be too lenient early on or have to be clipped anyway, so exponential-to-cap
+# models the "trust erodes fast, then the account is just marked untrustworthy" shape
+# more naturally.
+GHOSTING_PENALTY_CAP = 0.5
+GHOSTING_DECAY_TAU_SECONDS = 7 * 24 * 3600.0  # 7-day time constant
+
+# Composite score default weights (must sum to 1.0).
+DEFAULT_TRUST_WEIGHT = 0.7   # w1
+DEFAULT_VELOCITY_WEIGHT = 0.3  # w2
 
 def validate_and_normalize_matrix(matrix_c: np.ndarray, pre_trust_p: np.ndarray) -> np.ndarray:
     """
@@ -70,3 +87,54 @@ def calculate_delivery_velocity(completed_milestones: int, on_time_milestones: i
     if completed_milestones <= 0:
         return 0.0
     return float(on_time_milestones) / completed_milestones
+
+
+def calculate_ghosting_penalty(
+    silent_seconds: float,
+    cap: float = GHOSTING_PENALTY_CAP,
+    tau_seconds: float = GHOSTING_DECAY_TAU_SECONDS,
+) -> float:
+    """
+    Time-decay ghosting penalty: delta(t_silent) = cap * (1 - e^(-t_silent / tau)).
+
+    t_silent is the elapsed time (seconds) a user has gone unresponsive past the
+    deadline of a still-Active milestone they committed to. Exponential curve chosen
+    over linear so the penalty ramps up quickly but saturates at `cap` (see module
+    docstring comment above `GHOSTING_PENALTY_CAP`).
+    """
+    if silent_seconds <= 0:
+        return 0.0
+    return cap * (1 - math.exp(-silent_seconds / tau_seconds))
+
+
+def normalize_trust_score(raw_trust_score: float, n_users: int) -> float:
+    """
+    EigenTrust output is a probability distribution over n_users (sums to 1.0), so a
+    single user's raw score shrinks as the network grows and isn't on a comparable
+    scale to a 0..1 ratio like delivery velocity. Multiplying by n_users rescales it
+    to "trust relative to a uniform baseline" (1.0 == average trust), which is the
+    conventional normalization used when blending EigenTrust with other 0..1 signals.
+    """
+    if n_users <= 0:
+        return 0.0
+    return raw_trust_score * n_users
+
+
+def calculate_composite_score(
+    trust_component: float,
+    delivery_velocity: float,
+    ghosting_penalty: float,
+    w1: float = DEFAULT_TRUST_WEIGHT,
+    w2: float = DEFAULT_VELOCITY_WEIGHT,
+) -> float:
+    """
+    S_u = w1 * t_u + w2 * V_u - delta(t_silent)
+
+    trust_component: normalized EigenTrust score (see normalize_trust_score).
+    delivery_velocity: on-time submissions / total contracts, in [0, 1].
+    ghosting_penalty: output of calculate_ghosting_penalty.
+    w1 + w2 must sum to 1.0.
+    """
+    if not math.isclose(w1 + w2, 1.0, abs_tol=1e-9):
+        raise ValueError(f"w1 + w2 must sum to 1.0, got {w1 + w2}")
+    return (w1 * trust_component) + (w2 * delivery_velocity) - ghosting_penalty

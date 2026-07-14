@@ -1,6 +1,43 @@
 import React from "react";
+import { getServerSession } from "next-auth";
 
-export default function MilestonesPage() {
+import { authOptions } from "@/lib/auth";
+import { BACKEND_URL } from "@/lib/backend";
+import type { Milestone } from "@/lib/types";
+import { MilestoneDrawer } from "@/components/milestone-drawer";
+import { MilestoneStatusBadge } from "@/components/milestone-status-badge";
+import { MilestoneStatusActions } from "@/components/milestone-status-actions";
+
+async function getMilestones(userId: string): Promise<Milestone[]> {
+  try {
+    const res = await fetch(`${BACKEND_URL}/api/v1/users/${userId}/milestones`, { cache: "no-store" });
+    if (!res.ok) return [];
+    return await res.json();
+  } catch {
+    return [];
+  }
+}
+
+async function getCounterpartOptions(currentUserId: string): Promise<{ id: string; username: string }[]> {
+  try {
+    const res = await fetch(`${BACKEND_URL}/api/v1/users`, { cache: "no-store" });
+    if (!res.ok) return [];
+    const users: { id: string; username: string }[] = await res.json();
+    return users.filter((u) => u.id !== currentUserId);
+  } catch {
+    return [];
+  }
+}
+
+export default async function MilestonesPage() {
+  const session = await getServerSession(authOptions);
+  const currentUserId = session?.user?.id ?? "";
+
+  const [milestones, counterpartOptions] = await Promise.all([
+    getMilestones(currentUserId),
+    getCounterpartOptions(currentUserId),
+  ]);
+
   return (
     <div className="p-8 max-w-6xl mx-auto w-full">
       <div className="flex justify-between items-center mb-8">
@@ -13,9 +50,7 @@ export default function MilestonesPage() {
             Contractual delivery nodes tracked within our Neo4j graph schemas.
           </p>
         </div>
-        <button className="bg-slate-800 text-white text-xs font-semibold py-2 px-4 rounded hover:bg-slate-700 transition-all duration-150 ease-in-out font-mono shadow-sm">
-          + PROPOSE NEW MILESTONE
-        </button>
+        <MilestoneDrawer counterpartOptions={counterpartOptions} />
       </div>
 
       <div className="border border-slate-200 rounded-md p-6 bg-white">
@@ -25,6 +60,7 @@ export default function MilestonesPage() {
               <tr className="border-b border-slate-100 text-slate-400">
                 <th className="py-2">MILESTONE ID</th>
                 <th className="py-2">TITLE</th>
+                <th className="py-2">ROLE</th>
                 <th className="py-2">COUNTERPART NODE</th>
                 <th className="py-2">DEADLINE (UTC)</th>
                 <th className="py-2">STATUS</th>
@@ -32,50 +68,31 @@ export default function MilestonesPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              <tr>
-                <td className="py-4 font-bold select-all text-slate-900">m108-e4b9</td>
-                <td className="py-4 font-bold text-slate-900">Scaffold Core Data Layer API</td>
-                <td className="py-4 truncate max-w-[150px] select-all">31bfa98e-473d-4952-b138-164789b7aa12</td>
-                <td className="py-4">2026-06-15T18:00:00Z</td>
-                <td className="py-4">
-                  <span className="bg-slate-100 text-slate-800 px-2 py-0.5 rounded font-semibold text-[10px]">
-                    ACTIVE
-                  </span>
-                </td>
-                <td className="py-4 text-right">
-                  <button className="text-slate-800 font-bold hover:underline transition-all duration-150 ease-in-out">
-                    Submit Deliverable
-                  </button>
-                </td>
-              </tr>
-              <tr>
-                <td className="py-4 font-bold select-all text-slate-900">m109-8fac</td>
-                <td className="py-4 font-bold text-slate-900">NumPy Matrix Integration</td>
-                <td className="py-4 truncate max-w-[150px] select-all">31bfa98e-473d-4952-b138-164789b7aa12</td>
-                <td className="py-4">2026-06-20T12:00:00Z</td>
-                <td className="py-4">
-                  <span className="bg-slate-100 text-slate-800 px-2 py-0.5 rounded font-semibold text-[10px]">
-                    PROPOSED
-                  </span>
-                </td>
-                <td className="py-4 text-right">
-                  <span className="text-slate-400">Awaiting Approval</span>
-                </td>
-              </tr>
-              <tr>
-                <td className="py-4 font-bold select-all text-slate-900">m102-09ba</td>
-                <td className="py-4 font-bold text-slate-900">Initialize Next.js App Shell</td>
-                <td className="py-4 truncate max-w-[150px] select-all">31bfa98e-473d-4952-b138-164789b7aa12</td>
-                <td className="py-4">2026-06-02T12:00:00Z</td>
-                <td className="py-4">
-                  <span className="bg-emerald-50 text-emerald-800 px-2 py-0.5 rounded font-semibold text-[10px]">
-                    DELIVERED (ON TIME)
-                  </span>
-                </td>
-                <td className="py-4 text-right">
-                  <span className="text-slate-400">Locked</span>
-                </td>
-              </tr>
+              {milestones.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-slate-400">
+                    No milestones yet. Propose one to get started.
+                  </td>
+                </tr>
+              )}
+              {milestones.map((m) => {
+                const counterpartId = m.role === "Client" ? m.provider_id : m.client_id;
+                return (
+                  <tr key={m.id}>
+                    <td className="py-4 font-bold select-all text-slate-900">{m.id.slice(0, 8)}</td>
+                    <td className="py-4 font-bold text-slate-900">{m.title}</td>
+                    <td className="py-4">{m.role}</td>
+                    <td className="py-4 truncate max-w-[150px] select-all">{counterpartId}</td>
+                    <td className="py-4">{m.deadline}</td>
+                    <td className="py-4">
+                      <MilestoneStatusBadge milestone={m} />
+                    </td>
+                    <td className="py-4 text-right">
+                      <MilestoneStatusActions milestone={m} currentUserId={currentUserId} />
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

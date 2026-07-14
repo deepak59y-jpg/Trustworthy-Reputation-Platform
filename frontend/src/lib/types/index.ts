@@ -11,12 +11,16 @@ export interface MilestoneCreatePayload {
   deadline: string;       // ISO 8601 UTC string
 }
 
-export type MilestoneStatus = 
+export type MilestoneStatus =
   | "Proposed"
   | "Active"
   | "Delivered"
   | "Missed"
   | "Disputed";
+
+export interface MilestoneUpdateStatusPayload {
+  new_status: MilestoneStatus;
+}
 
 export interface Milestone {
   id: string;             // UUID v4
@@ -25,8 +29,9 @@ export interface Milestone {
   status: MilestoneStatus;
   client_id: string;
   provider_id: string;
-  delivered_at?: string;  // ISO 8601 UTC string
-  on_time?: boolean;
+  role: "Client" | "Provider" | null;
+  submitted_at?: string | null; // ISO 8601 UTC string
+  on_time?: boolean | null;
 }
 
 export interface ReputationMetrics {
@@ -34,10 +39,27 @@ export interface ReputationMetrics {
   network_percentile: number;
   delivery_velocity: number;
   dispute_rate: number;
+  composite_score: number;
+  ghosting_penalty: number;
 }
 
 export interface ReputationResponse {
   user_id: string;
   metrics: ReputationMetrics;
   last_updated: string;   // ISO 8601 UTC string
+}
+
+export interface UserRegisterPayload {
+  username: string; // min_length=3, max_length=40
+  password: string; // min_length=8, max_length=200
+}
+
+export interface UserLoginPayload {
+  username: string;
+  password: string;
+}
+
+export interface AuthUserResponse {
+  id: string;
+  username: string;
 }
