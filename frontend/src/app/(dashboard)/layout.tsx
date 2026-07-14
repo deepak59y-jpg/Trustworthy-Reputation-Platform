@@ -1,11 +1,19 @@
 import React from "react";
 import Link from "next/link";
+import { getServerSession } from "next-auth";
 
-export default function DashboardLayout({
+import { authOptions } from "@/lib/auth";
+import { SignOutButton } from "@/components/sign-out-button";
+
+export default async function DashboardLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
+  const session = await getServerSession(authOptions);
+  const currentUserId = session?.user?.id ?? "unknown";
+  const currentUsername = session?.user?.name ?? "unknown";
+
   return (
     <div className="min-h-screen flex bg-slate-50">
       {/* Sidebar Nav */}
@@ -44,15 +52,13 @@ export default function DashboardLayout({
         <div className="p-4 border-t border-slate-100 bg-slate-50/50">
           <div className="flex flex-col gap-1.5">
             <span className="text-[10px] font-mono text-slate-400">AUTHENTICATED IDENTITY</span>
-            <span className="text-xs font-bold text-slate-800 font-mono truncate select-all">
-              76da89fe-832d-4112-a894-27489bb289cf
+            <span className="text-xs font-bold text-slate-800 font-mono truncate">
+              {currentUsername}
             </span>
-            <Link
-              href="/"
-              className="text-[10px] font-mono text-slate-500 hover:text-slate-800 transition-all duration-150 ease-in-out underline mt-1"
-            >
-              Disconnect Node
-            </Link>
+            <span className="text-[10px] text-slate-400 font-mono truncate select-all">
+              {currentUserId}
+            </span>
+            <SignOutButton />
           </div>
         </div>
       </aside>
